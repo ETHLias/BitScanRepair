@@ -29,6 +29,10 @@ Nothing is ever deleted outright: replaced, deleted and damaged files are kept u
 
 📖 Full guide (features, safety rules, command line, building): **[docs/GUIDE.md](docs/GUIDE.md)**
 
+## Disclaimer
+
+Coded using Claude Opus 5.5.
+
 ## License
 
 Copyright (c) 2026 ETHLias · [GPL-3.0](LICENSE) · Not a replacement for a backup.
