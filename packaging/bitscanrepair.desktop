@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=BitScanRepair
+Comment=Protect files against bit rot with verified mirrors on two drives
+Exec=bitscanrepair
+Icon=bitscanrepair
+Terminal=false
+Categories=Utility;System;Archiving;

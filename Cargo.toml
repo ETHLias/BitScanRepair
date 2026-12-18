@@ -1,0 +1,79 @@
+[package]
+name = "bitscanrepair"
+version = "0.1.0"
+edition = "2021"
+authors = ["ETHLias"]
+description = "Bit rot detection, repair, mirrored pools and bit refresh"
+license = "GPL-3.0-only"
+default-run = "bitscanrepair"
+
+[lib]
+name = "bsr"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bitscanrepair"
+path = "src/main.rs"
+
+[[bin]]
+name = "bsr"
+path = "src/bin/bsr.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = { version = "0.22", optional = true }
+blake3 = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crc32fast = "1"
+dirs = "6"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"], optional = true }
+eframe = "0.31"
+egui_extras = "0.31"
+filetime = "0.2"
+libc = "0.2"
+notify = "8"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", features = ["blocking"] }
+# The file dialogs (rfd → xdg desktop portal over D-Bus) need a Tokio runtime.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.21"
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO",
+  "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[dev-dependencies]
+png = "0.17"
+
+[build-dependencies]
+embed-resource = "3.0.12"
+
+[features]
+# Pro edition (proprietary code in src/pro/, not part of the open-source release).
+# Build with: cargo build --release --features pro
+pro = ["dep:ed25519-dalek", "dep:base64"]
+
+[package.metadata.deb]
+maintainer = "ETHLias"
+section = "utils"
+assets = [
+  ["target/release/bitscanrepair", "usr/bin/", "755"],
+  ["target/release/bsr", "usr/bin/", "755"],
+  ["packaging/bitscanrepair.desktop", "usr/share/applications/", "644"],
+]
