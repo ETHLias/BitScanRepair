@@ -968,7 +968,7 @@ impl Pool {
     /// Walk `prefix` on one drive. Only protected paths are recorded; folders
     /// on the way to protected ones are walked through. A folder holding
     /// another pool's identity file is not entered: it goes to `nested`.
-    fn scan_into(root: &Path, prefix: &str, layout: &Layout, map: &mut BTreeMap<String, DiskInfo>, nested: &mut BTreeSet<String>, rep: &dyn Reporter) {
+    fn scan_into(root: &Path, prefix: &str, layout: &Layout, map: &mut BTreeMap<String, DiskInfo>, nested: &mut BTreeSet<String>, tmps: &mut Vec<String>, rep: &dyn Reporter) {
         let info = |md: &fs::Metadata| DiskInfo {
             kind: if md.is_dir() { Kind::Dir } else { Kind::File },
             size: if md.is_dir() { 0 } else { md.len() },
@@ -976,6 +976,10 @@ impl Pool {
             written: if md.is_dir() { 0 } else { written_secs(md) },
         };
         let base = rel_to_abs(root, prefix);
+        // A scan of single files: the walk below never passes their temp files.
+        if !prefix.is_empty() && !is_ignored(prefix) && layout.covered(prefix) && tmp_path(&base).is_file() {
+            tmps.push(format!("{prefix}{TMP_SUFFIX}"));
+        }
         let Ok(md) = fs::symlink_metadata(&base) else { return };
         if !prefix.is_empty() {
             if is_ignored(prefix) || md.file_type().is_symlink() || !(md.is_dir() || md.is_file()) {
@@ -995,6 +999,7 @@ impl Pool {
         let mut found: Vec<String> = Vec::new();
         {
             let found = &mut found;
+            let tmps = &mut *tmps;
             let walker = WalkDir::new(&base).min_depth(1).follow_links(false).into_iter().filter_entry(move |e| {
                 let Some(rel) = abs_to_rel(root, e.path()) else { return false };
                 if e.file_name() == META_DIR {
@@ -1003,6 +1008,11 @@ impl Pool {
                         found.push(parent_rel(&rel).to_string());
                     }
                     return false;
+                }
+                // Left by a copy that was cut off (power loss, unplugged
+                // drive): see [`Pool::recover_tmps`].
+                if rel.ends_with(TMP_SUFFIX) && e.file_type().is_file() && layout.covered(&rel[..rel.len() - TMP_SUFFIX.len()]) {
+                    tmps.push(rel.clone());
                 }
                 !is_ignored(&rel) && (layout.covered(&rel) || layout.structural(&rel))
             });
@@ -1060,14 +1070,15 @@ impl Pool {
     /// decide on, the scanned prefixes, and per drive the folders it must not
     /// touch: other pools' folders, and protected folders that are missing on
     /// it (renamed or deleted outside the app: never read as "delete
-    /// everything in it", the other drives' copy is put back instead).
+    /// everything in it", the other drives' copy is put back instead), and
+    /// per drive the temp files left by interrupted copies.
     #[allow(clippy::type_complexity)]
-    fn collect(&mut self, scope: &Scope, rep: &dyn Reporter) -> (Vec<BTreeMap<String, DiskInfo>>, Vec<String>, Vec<String>, Vec<BTreeSet<String>>, Vec<BTreeSet<String>>) {
+    fn collect(&mut self, scope: &Scope, rep: &dyn Reporter) -> (Vec<BTreeMap<String, DiskInfo>>, Vec<String>, Vec<String>, Vec<BTreeSet<String>>, Vec<BTreeSet<String>>, Vec<Vec<String>>) {
         let minimal = self.prefixes(scope);
         rep.phase("Scanning folders", 0, false);
         let layout = &self.layout;
         // Every drive is walked by its own thread.
-        let scanned: Vec<(BTreeMap<String, DiskInfo>, BTreeSet<String>)> = std::thread::scope(|s| {
+        let scanned: Vec<(BTreeMap<String, DiskInfo>, (BTreeSet<String>, Vec<String>))> = std::thread::scope(|s| {
             let hs: Vec<_> = self
                 .members
                 .iter()
@@ -1076,16 +1087,29 @@ impl Pool {
                     s.spawn(move || {
                         let mut map = BTreeMap::new();
                         let mut nested = BTreeSet::new();
+                        let mut tmps = Vec::new();
                         for pre in minimal {
-                            Self::scan_into(&m.root, pre, layout, &mut map, &mut nested, rep);
+                            Self::scan_into(&m.root, pre, layout, &mut map, &mut nested, &mut tmps, rep);
                         }
-                        (map, nested)
+                        (map, (nested, tmps))
                     })
                 })
                 .collect();
             hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
         });
-        let (disk, blocked): (Vec<_>, Vec<_>) = scanned.into_iter().unzip();
+        let (disk, found): (Vec<_>, Vec<_>) = scanned.into_iter().unzip();
+        let (blocked, tmps): (Vec<BTreeSet<String>>, Vec<Vec<String>>) = found.into_iter().unzip();
+        // Leftover temp files inside another pool's folder are that pool's.
+        let tmps: Vec<Vec<String>> = tmps
+            .into_iter()
+            .zip(&blocked)
+            .map(|(t, b)| {
+                let mut t: Vec<String> = t.into_iter().filter(|p| !b.iter().any(|n| is_under(p, n))).collect();
+                t.sort();
+                t.dedup();
+                t
+            })
+            .collect();
         let full = minimal.iter().any(|p| p.is_empty()) || matches!(scope, Scope::All);
         if full {
             self.nested.clear();
@@ -1124,12 +1148,93 @@ impl Pool {
                 paths.extend(keys.filter(|k| self.layout.covered(k)).cloned());
             }
         }
-        (disk, paths.into_iter().collect(), minimal, blocked, lost)
+        (disk, paths.into_iter().collect(), minimal, blocked, lost, tmps)
     }
 
     // -----------------------------------------------------------------------
     // Sync
     // -----------------------------------------------------------------------
+
+    /// Deal with the temp files (`name.bsr-tmp`) that copies, repairs and bit
+    /// refreshes left behind when they were cut off by a power loss, a crash
+    /// or an unplugged drive. A file is only ever replaced by renaming its
+    /// verified temp copy over it, so:
+    ///
+    /// * the file is still there: the copy never finished, or did but was not
+    ///   renamed in yet; the old file is intact, and the temp file is deleted;
+    /// * the file is missing and the temp copy holds a version the pool knows
+    ///   (recorded on a drive, or just hashed on one): it was cut off between
+    ///   moving the old version to the trash and renaming the new one in, so
+    ///   the rename is finished now; otherwise the missing file would read as
+    ///   deleted on this drive and be deleted on the others too;
+    /// * the file is missing and the temp copy is unknown (a new file whose
+    ///   copy was cut off halfway): moved to the trash under its temp name,
+    ///   never deleted, as it cannot be proven to be a copy.
+    ///
+    /// When a missing file cannot be settled (unreadable temp copy, failed
+    /// rename), nothing is decided for its path in this scan.
+    fn recover_tmps(&mut self, tmps: &[Vec<String>], disk: &mut [BTreeMap<String, DiskInfo>], paths: &mut Vec<String>, report: &mut Report, rep: &dyn Reporter) {
+        let session = stamp();
+        let mut unsettled: BTreeSet<String> = BTreeSet::new();
+        let mut added = false;
+        for (m, list) in tmps.iter().enumerate() {
+            let root = self.members[m].root.clone();
+            let label = self.members[m].label.clone();
+            for t in list {
+                let p = &t[..t.len() - TMP_SUFFIX.len()];
+                let tmp = rel_to_abs(&root, t);
+                let abs = rel_to_abs(&root, p);
+                if fs::symlink_metadata(&abs).is_ok() {
+                    match fs::remove_file(&tmp) {
+                        Ok(()) => rep.detail(&format!("removed the unfinished copy \"{t}\" on \"{label}\" (the file itself is intact)")),
+                        Err(e) => rep.log(Level::Warn, &format!("cannot remove the unfinished copy \"{t}\" on \"{label}\": {e}")),
+                    }
+                    continue;
+                }
+                let fh = match hash_file_uncached(&tmp) {
+                    Ok(fh) => fh,
+                    Err(e) => {
+                        rep.log(Level::Warn, &format!("\"{p}\" is missing on \"{label}\" and its unfinished copy cannot be read ({e}); it is left as it is for now"));
+                        unsettled.insert(p.to_string());
+                        continue;
+                    }
+                };
+                let live = |e: &Entry| e.live() && e.k == Kind::File && e.h == fh.hash && e.sz == fh.size;
+                let known = self.canon.get(p).map(live).unwrap_or(false)
+                    || self.members.iter().any(|k| k.own.get(p).map(live).unwrap_or(false) || k.cache.get(p).map(|c| c.h == fh.hash && c.sz == fh.size).unwrap_or(false));
+                if !known {
+                    match move_to_bin(&root, t, "trash", &session) {
+                        Ok(_) => rep.log(Level::Warn, &format!("an unfinished copy of \"{p}\" on \"{label}\" (cut off by a power loss or an unplugged drive?) was moved to the drive's trash")),
+                        Err(e) => rep.log(Level::Warn, &format!("cannot move the unfinished copy \"{t}\" on \"{label}\" to the trash: {e:#}")),
+                    }
+                    continue;
+                }
+                let md = match commit_tmp(&tmp, &abs).and_then(|_| Ok(fs::metadata(&abs)?)) {
+                    Ok(md) => md,
+                    Err(e) => {
+                        rep.log(Level::Warn, &format!("\"{p}\" is missing on \"{label}\" and its verified copy cannot be put in place: {e:#}"));
+                        unsettled.insert(p.to_string());
+                        continue;
+                    }
+                };
+                rep.log(Level::Warn, &format!("\"{p}\" on \"{label}\": finished a copy that was cut off (power loss or unplugged drive?)"));
+                let mt = mtime_ns(&md);
+                disk[m].insert(p.to_string(), DiskInfo { kind: Kind::File, size: md.len(), mtime: mt, written: written_secs(&md) });
+                self.members[m].cache.insert(p.to_string(), Cached { p: p.to_string(), sz: fh.size, mt, h: fh.hash.clone(), b: fh.blocks.clone() });
+                if paths.binary_search_by(|x| x.as_str().cmp(p)).is_err() {
+                    paths.push(p.to_string());
+                    added = true;
+                }
+            }
+        }
+        if added {
+            paths.sort();
+        }
+        if !unsettled.is_empty() {
+            paths.retain(|p| !unsettled.contains(p));
+            report.retry.extend(unsettled);
+        }
+    }
 
     /// Hash every file that is new or changed on a drive (and not already in
     /// the hash cache). Drives are read in parallel, `read_lanes` files at a
@@ -1246,7 +1351,7 @@ impl Pool {
         self.absorb_pending(rep)?;
         // Members whose files must not overwrite the pool's version.
         let linking: Vec<usize> = (0..self.members.len()).filter(|&m| self.members[m].fresh || Some(self.members[m].id) == opts.linking).collect();
-        let (disk, paths, prefixes, blocked, lost) = self.collect(scope, rep);
+        let (mut disk, mut paths, prefixes, blocked, lost, tmps) = self.collect(scope, rep);
         if rep.cancelled() {
             bail!(Cancelled);
         }
@@ -1254,13 +1359,16 @@ impl Pool {
         // that turns into deletions.
         self.check_present()?;
         let n = self.members.len();
-        let total = paths.len() as u64;
 
         // ---- Phase 1a: hash new and changed files (all drives in parallel) ----
         let failed = self.hash_changed(&paths, &disk, &mut report, rep)?;
 
+        // ---- Phase 1a': finish or clear copies cut off by a power loss or
+        // an unplugged drive, before a missing file can read as deleted ----
+        self.recover_tmps(&tmps, &mut disk, &mut paths, &mut report, rep);
+
         // ---- Phase 1b: decide (reads only) ----
-        rep.phase("Comparing", total, false);
+        rep.phase("Comparing", paths.len() as u64, false);
         let mut decisions: Vec<Decision> = Vec::new();
         let mut destructive = 0usize;
         'paths: for p in paths.iter() {

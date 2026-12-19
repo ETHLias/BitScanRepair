@@ -212,7 +212,15 @@ Detect the drive type automatically (Linux: `/sys/block/*/queue/rotational`; Win
 On Btrfs, ZFS and ReFS (with integrity streams), a rewrite already lands in new locations, and the filesystem checksums data. Detect these filesystems and recommend their native scrub; BitScanRepair runs alongside it rather than duplicating its work.
 
 ### 8.6 Interruption safety
-A write-ahead **journal** records each step. On startup, any leftover `.bsr-tmp` files are either completed (if they verify) or deleted (if they don't). The original is untouched until the atomic rename, so a power loss at any point leaves either the old file or the new one intact.
+The original is untouched until the atomic rename, so a power loss, crash or unplugged drive at any point leaves either the old file or the new one intact. A replace (sync) or repair first moves the old version to the trash or quarantine and then renames the verified copy in. A cut between those two steps leaves the file missing, with its verified copy next to it as `name.bsr-tmp`.
+
+Every scan settles the leftover `.bsr-tmp` files it passes, after hashing and before anything is compared, so a missing file is never read as deleted:
+- **The file is there:** the copy never replaced it. The temp file is deleted.
+- **The file is missing and the temp copy is a version the pool knows** (recorded on a drive, or just hashed on one): the rename is finished.
+- **The file is missing and the temp copy is unknown** (a new file's first copy, cut off halfway): it is moved to the drive's trash under its temp name. It is never deleted, because nothing proves it is only a copy.
+- **It cannot be settled** (unreadable, or the rename fails): nothing is decided for that path in this scan.
+
+Manifests are written to a temp file, fsynced and renamed, and the previous version is kept as `manifest.prev.jsonl` in case the current one is damaged. Job records on the drives let an interrupted job be resumed.
 
 ---
 
@@ -282,7 +290,7 @@ A write-ahead **journal** records each step. On startup, any leftover `.bsr-tmp`
 
 - **Fault injector (built-in test mode):** flips random bits, truncates files, zeroes blocks in a test folder, and confirms detection and repair.
 - **Linux `dm-flakey` / `dm-error`:** simulates unreadable sectors.
-- **Power-loss simulation:** kill the process at every journal step and check that no data is lost.
+- **Power-loss simulation:** leave a drive in each state an interrupted copy, repair or refresh can leave (`tests/power_loss.rs`) and check that the next scan loses and deletes nothing.
 - **Property-based tests:** for any damage pattern within the parity budget, repair must return the exact original.
 - **Cross-platform CI:** Windows and Linux runners, plus NTFS, ext4, Btrfs and exFAT filesystems.
 

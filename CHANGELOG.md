@@ -3,6 +3,22 @@
 All notable changes to BitScanRepair. Versions are named after the release
 date: `VYYYY-MM-DD-NN`, where `NN` counts the releases of that day.
 
+## V2026-12-19-02 (2026-12-19)
+
+### Fixed
+
+- **Safe after a power loss or an unplugged drive in the middle of a
+  replace or repair.** A sync that replaces a file, or a repair, first
+  moves the old version to the trash or quarantine and then puts the
+  verified new copy in place. If it was cut off between those two steps,
+  the next scan read the file as deleted on that drive and moved the
+  good copies on the other drives to their trash. Now every scan finishes
+  such a copy, or sets it aside, before it compares anything.
+- **Leftover temp files are cleaned up.** Copies cut off halfway left
+  `name.bsr-tmp` files that were never removed and kept using space on
+  the drive. A scan now deletes them when the file itself is intact. It
+  moves them to the drive's trash when it cannot tell what they are.
+
 ## V2026-12-19-01 (2026-12-19)
 
 ### Fixed
