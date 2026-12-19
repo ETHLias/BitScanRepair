@@ -3,6 +3,20 @@
 All notable changes to BitScanRepair. Versions are named after the release
 date: `VYYYY-MM-DD-NN`, where `NN` counts the releases of that day.
 
+## V2026-12-19-01 (2026-12-19)
+
+### Fixed
+
+- **Faster bit refresh on hard disks.** The new copy of each file is on the
+  same disk as the old one. The refresh now reads and writes in 32 MiB
+  chunks, and each chunk is written out before the next one is read.
+  Before, it went in 1 MiB steps, the head moved between the old file and
+  the new copy for almost every MiB, and USB hard disks slowed down to a
+  few MB/s. The read-back check also reads in larger pieces, and refreshed
+  files no longer fill the system's file cache. Hashes are unchanged.
+  SMR drives (most 2.5" portable drives) still slow down during long
+  refreshes once their own write cache is full.
+
 ## V2026-12-18-01 (2026-12-18)
 
 ### Added

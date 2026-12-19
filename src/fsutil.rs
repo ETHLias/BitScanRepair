@@ -12,6 +12,14 @@ use crate::hashing::{BlockHasher, FileHash};
 
 /// Block size for block hashes and I/O.
 pub const BLOCK: usize = 1 << 20;
+/// I/O size of a copy whose source and target are on the same disk (a bit
+/// refresh). A hard disk then moves its head between the old file and the
+/// new copy once per 32 MiB instead of once per block, which saves most of
+/// the seeking. Hashes are still made per [`BLOCK`].
+pub const SAME_DISK_CHUNK: usize = 32 * BLOCK;
+/// I/O size of an uncached read-back: large direct reads keep a hard disk
+/// streaming instead of losing a turn of the platter between small ones.
+pub const VERIFY_CHUNK: usize = 8 * BLOCK;
 /// Suffix of temporary files written before an atomic rename.
 pub const TMP_SUFFIX: &str = ".bsr-tmp";
 /// Metadata folder at the root of every pool member.
@@ -310,10 +318,60 @@ pub fn drop_cache(f: &File) {
     }
 }
 
+/// Hash bytes read in one go (several blocks; only the last may be short)
+/// block by block, so the hash is the same however large the reads are.
+fn hash_blocks(h: &mut BlockHasher, data: &[u8]) {
+    for block in data.chunks(BLOCK) {
+        h.update_block(block);
+    }
+}
+
+/// Are `a` and `b` on the same disk (file system)?
+pub fn same_disk(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((fs::metadata(a), fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((mount_point(a), mount_point(b)), (Some(x), Some(y)) if x == y)
+    }
+}
+
+/// Put the `len` bytes just written at `off` on the disk and wait for them,
+/// so a copy on the same disk alternates whole chunks of reading and
+/// writing instead of the OS writing in the background while it reads.
+fn write_out(f: &File, off: u64, len: usize) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+        // SAFETY: valid fd for the lifetime of f.
+        let done = unsafe { libc::sync_file_range(f.as_raw_fd(), off as libc::off64_t, len as libc::off64_t, flags) } == 0;
+        if !done {
+            // Not supported by this file system: a data sync does the same.
+            f.sync_data()?;
+        }
+        // The copy is read back from the disk anyway; keeping it in the
+        // cache would only push out what the rest of the system uses.
+        // SAFETY: valid fd.
+        unsafe {
+            libc::posix_fadvise(f.as_raw_fd(), off as libc::off_t, len as libc::off_t, libc::POSIX_FADV_DONTNEED);
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (off, len);
+        f.sync_data()
+    }
+}
+
 /// Hash a file reading from the disk (not the page cache) where possible.
 pub fn hash_file_uncached(path: &Path) -> io::Result<FileHash> {
     let (mut f, direct) = open_uncached(path)?;
-    let mut buf = AlignedBuf::new(BLOCK);
+    let mut buf = AlignedBuf::new(VERIFY_CHUNK);
     let mut h = BlockHasher::new();
     let res: io::Result<()> = (|| {
         loop {
@@ -321,8 +379,8 @@ pub fn hash_file_uncached(path: &Path) -> io::Result<FileHash> {
             if n == 0 {
                 break;
             }
-            h.update_block(&buf.as_mut_slice()[..n]);
-            if n < BLOCK {
+            hash_blocks(&mut h, &buf.as_mut_slice()[..n]);
+            if n < VERIFY_CHUNK {
                 break;
             }
         }
@@ -391,8 +449,13 @@ pub fn copy_to_tmp(src: &Path, dst: &Path, expected: Option<&str>, src_uncached:
             .truncate(true)
             .open(&tmp)
             .with_context(|| format!("create {}", tmp.display()))?;
-        let mut buf = AlignedBuf::new(BLOCK);
+        // On one disk (a bit refresh) read and write in large chunks, each
+        // written out before the next is read; see [`SAME_DISK_CHUNK`].
+        let same = dst.parent().map(|d| same_disk(src, d)).unwrap_or(false);
+        let size = if same { SAME_DISK_CHUNK } else { BLOCK };
+        let mut buf = AlignedBuf::new(size);
         let mut h = BlockHasher::new();
+        let mut off = 0u64;
         loop {
             let read = if direct { read_direct(&mut input, buf.as_mut_slice()) } else { read_full(&mut input, buf.as_mut_slice()) };
             let n = match read {
@@ -410,9 +473,13 @@ pub fn copy_to_tmp(src: &Path, dst: &Path, expected: Option<&str>, src_uncached:
                 break;
             }
             let chunk = &buf.as_mut_slice()[..n];
-            h.update_block(chunk);
+            hash_blocks(&mut h, chunk);
             out.write_all(chunk).with_context(|| format!("write {}", tmp.display()))?;
-            if n < BLOCK {
+            if same {
+                write_out(&out, off, n).with_context(|| format!("write {}", tmp.display()))?;
+            }
+            off += n as u64;
+            if n < size {
                 break;
             }
         }
