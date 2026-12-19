@@ -41,7 +41,7 @@ Each release lists its `SHA256SUMS`.
 
 ## Support
 
-BitScanRepair is free. If it helps you, you can **[support it with a donation ☕](https://ETHLias.gumroad.com/l/bitscanrepair)**.
+BitScanRepair is free. If it helps you, you can **[support it with a donation ☕](https://buymeacoffee.com/ethlias)**.
 
 ## License & Disclaimer
 
