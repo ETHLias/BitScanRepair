@@ -3,6 +3,37 @@
 All notable changes to BitScanRepair. Versions are named after the release
 date: `VYYYY-MM-DD-NN`, where `NN` counts the releases of that day.
 
+## V2026-12-19-03 (2026-12-19)
+
+### Added
+
+- **Resizable columns in the file browser.** Drag the line between two
+  column headers to make a column wider or narrower. The widths are kept
+  after a restart (separately for each number of "Bit age" columns).
+- **Sideways scrolling in the file browser.** When the columns are wider
+  than the window, a scroll bar appears under the list (or use
+  Shift + mouse wheel).
+- **One "Bit age" column for many drives.** With up to three drives
+  connected, there is one **Age** column per drive, as before. With more,
+  a single **▶ Bit age** column shows the oldest age over all drives
+  (hover it for each drive's age). Click its header to open one column
+  per drive, and **◀** to close them again. The choice is kept.
+- **Chinese, Japanese and Korean text.** File, folder, pool and drive
+  names in these scripts were shown as empty boxes. The app now uses a
+  CJK font installed on the system (Noto Sans CJK, WenQuanYi or Droid
+  Sans Fallback on Linux, Microsoft YaHei or SimHei on Windows). To pick
+  another one, set `BITSCANREPAIR_CJK_FONT` to the font file
+  (`file.ttc:2` for the third font in a collection).
+- **Interface and text size.** Under the pool list: **UI size** scales the
+  whole window and **Text** scales only the text. Ctrl + and Ctrl − also
+  change the UI size, and Ctrl 0 resets it. Both sizes are kept.
+
+### Fixed
+
+- The pool actions and the pool list now scroll when they do not fit,
+  instead of running under the settings at the bottom of the left panel.
+- The file browser's toolbar wraps onto a second line in a narrow window.
+
 ## V2026-12-19-02 (2026-12-19)
 
 ### Fixed

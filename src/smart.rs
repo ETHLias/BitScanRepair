@@ -1,8 +1,9 @@
 //! SMART health of the drive that holds a folder. Read only: nothing is
 //! written to the drive and no self-test is started.
 //!
-//! Linux: UDisks (the desktop's disk service, no admin rights needed) and,
-//! when it has nothing for the drive, `smartctl` if it is installed.
+//! Linux: UDisks (the desktop's disk service, no admin rights needed); when
+//! it has nothing for the drive (USB drives), the drive's own SMART data
+//! through ATA pass-through (root only), then `smartctl` if it is installed.
 //! Windows: the Windows storage service for the overview, then the drive's
 //! own SMART data: the NVMe health log, ATA SMART for SATA drives and ATA
 //! pass-through for USB drives. Most of these need administrator rights;
@@ -183,9 +184,9 @@ pub fn check(path: &Path) -> Result<SmartReport> {
     imp::check(&path).map(SmartReport::finish)
 }
 
-/// Check again with administrator rights: Windows asks the user (UAC) and
-/// runs this program once more to read the drive; Linux runs smartctl through
-/// pkexec. Fails if the user says no.
+/// Check again with administrator rights: this program runs once more to
+/// read the drive, after Windows (UAC) or Linux (pkexec) asked the user.
+/// Fails if the user says no.
 pub fn check_elevated(path: &Path) -> Result<SmartReport> {
     let path = path.canonicalize().with_context(|| format!("{} is not reachable", path.display()))?;
     imp::check_elevated(&path).map(SmartReport::finish)
@@ -196,14 +197,21 @@ pub fn check_elevated(path: &Path) -> Result<SmartReport> {
 pub const HELPER_ARG: &str = "--smart-json";
 
 /// Run as the elevated helper if the command line asks for it: `--smart-json
-/// FOLDER OUT.json`. Returns the exit code to end with.
+/// FOLDER OUT.json` (`-` for standard output). Returns the exit code to end with.
 pub fn helper_main() -> Option<i32> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if args.len() != 4 || args[1] != HELPER_ARG {
         return None;
     }
     let res: std::result::Result<SmartReport, String> = check(Path::new(&args[2])).map_err(|e| format!("{e:#}"));
-    let ok = std::fs::write(&args[3], serde_json::to_vec(&res).unwrap_or_default()).is_ok();
+    let json = serde_json::to_vec(&res).unwrap_or_default();
+    let ok = if args[3] == "-" {
+        use std::io::Write;
+        let mut o = std::io::stdout().lock();
+        o.write_all(&json).and_then(|_| o.write_all(b"\n")).and_then(|_| o.flush()).is_ok()
+    } else {
+        std::fs::write(&args[3], json).is_ok()
+    };
     Some(if ok { 0 } else { 1 })
 }
 
@@ -451,7 +459,7 @@ fn parse_nvme_log(d: &[u8]) -> NvmeLog {
 }
 
 /// Parse ATA SMART READ DATA (and READ THRESHOLDS, if read) into the table.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
 fn parse_ata(data: &[u8], thresh: Option<&[u8]>) -> Vec<SmartAttr> {
     let mut out = Vec::new();
     for i in 0..30 {
@@ -468,7 +476,7 @@ fn parse_ata(data: &[u8], thresh: Option<&[u8]>) -> Vec<SmartAttr> {
 }
 
 /// A SMART data block is valid when its bytes add up to 0 (mod 256).
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
 fn checksum_ok(d: &[u8]) -> bool {
     d.len() >= 512 && d[..512].iter().fold(0u8, |a, b| a.wrapping_add(*b)) == 0 && d[..512].iter().any(|b| *b != 0)
 }
@@ -607,6 +615,188 @@ fn smartctl(device: &str, elevated: bool) -> Result<Option<SmartReport>> {
         r.warnings.push(format!("smartctl: {last_msg}"));
     }
     Ok(Some(r))
+}
+
+#[cfg(target_os = "linux")]
+mod sg {
+    //! The drive's own SMART data through the kernel's SCSI generic interface
+    //! (SG_IO): ATA PASS-THROUGH, which SATA drives (libata) and most USB
+    //! enclosures (SCSI-ATA translation bridges) understand. Only root may
+    //! send these commands. Read only: SMART READ DATA / THRESHOLDS, SMART
+    //! RETURN STATUS and IDENTIFY DEVICE.
+    use std::ffi::c_void;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const SG_IO: u32 = 0x2285;
+    const SG_DXFER_NONE: i32 = -1;
+    const SG_DXFER_FROM_DEV: i32 = -3;
+    const DRIVER_SENSE: u16 = 0x08;
+    const SENSE_LEN: usize = 32;
+
+    /// `struct sg_io_hdr` from <scsi/sg.h>.
+    #[repr(C)]
+    struct SgIoHdr {
+        interface_id: i32,
+        dxfer_direction: i32,
+        cmd_len: u8,
+        mx_sb_len: u8,
+        iovec_count: u16,
+        dxfer_len: u32,
+        dxferp: *mut c_void,
+        cmdp: *const u8,
+        sbp: *mut u8,
+        timeout: u32,
+        flags: u32,
+        pack_id: i32,
+        usr_ptr: *mut c_void,
+        status: u8,
+        masked_status: u8,
+        msg_status: u8,
+        sb_len_wr: u8,
+        host_status: u16,
+        driver_status: u16,
+        resid: i32,
+        duration: u32,
+        info: u32,
+    }
+
+    pub enum Err {
+        /// Needs root.
+        Denied,
+        Other,
+    }
+
+    fn err(e: &std::io::Error) -> Err {
+        match e.raw_os_error() {
+            Some(libc::EACCES) | Some(libc::EPERM) => Err::Denied,
+            _ => Err::Other,
+        }
+    }
+
+    pub struct Dev(std::fs::File);
+
+    /// Open a whole disk ("/dev/sdb") for SG_IO.
+    pub fn open(path: &str) -> Result<Dev, Err> {
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).map(Dev).map_err(|e| err(&e))
+    }
+
+    /// Send one command. Returns the SCSI status and the sense data.
+    fn send(d: &Dev, cdb: &[u8], data: Option<&mut [u8]>) -> Result<(u8, [u8; SENSE_LEN]), Err> {
+        let mut sense = [0u8; SENSE_LEN];
+        let (dir, ptr, len) = match data {
+            Some(b) => (SG_DXFER_FROM_DEV, b.as_mut_ptr() as *mut c_void, b.len() as u32),
+            None => (SG_DXFER_NONE, std::ptr::null_mut(), 0),
+        };
+        let mut h = SgIoHdr {
+            interface_id: b'S' as i32,
+            dxfer_direction: dir,
+            cmd_len: cdb.len() as u8,
+            mx_sb_len: SENSE_LEN as u8,
+            iovec_count: 0,
+            dxfer_len: len,
+            dxferp: ptr,
+            cmdp: cdb.as_ptr(),
+            sbp: sense.as_mut_ptr(),
+            timeout: 10_000,
+            flags: 0,
+            pack_id: 0,
+            usr_ptr: std::ptr::null_mut(),
+            status: 0,
+            masked_status: 0,
+            msg_status: 0,
+            sb_len_wr: 0,
+            host_status: 0,
+            driver_status: 0,
+            resid: 0,
+            duration: 0,
+            info: 0,
+        };
+        // SAFETY: the header and the buffers it points to (cdb, data, sense)
+        // live and keep their lengths for the whole (synchronous) call.
+        let rc = unsafe { libc::ioctl(d.0.as_raw_fd(), SG_IO as _, &mut h as *mut SgIoHdr) };
+        if rc != 0 {
+            return Err(err(&std::io::Error::last_os_error()));
+        }
+        if h.host_status != 0 || (h.driver_status & 0x0F) & !DRIVER_SENSE != 0 {
+            return Err(Err::Other);
+        }
+        Ok((h.status, sense))
+    }
+
+    /// An ATA command that reads one 512-byte sector (PIO data-in):
+    /// ATA PASS-THROUGH (16), then (12) for bridges that know only that one.
+    fn pio_in(d: &Dev, command: u8, feature: u8, lba_mid: u8, lba_high: u8) -> Result<Vec<u8>, Err> {
+        let mut last = Err::Other;
+        for cdb in [
+            // protocol 4 (PIO data-in); T_DIR in, BYT_BLOK, T_LENGTH in the sector count
+            vec![0x85, 0x08, 0x0E, 0, feature, 0, 1, 0, 0, 0, lba_mid, 0, lba_high, 0, command, 0],
+            vec![0xA1, 0x08, 0x0E, feature, 1, 0, lba_mid, lba_high, 0, command, 0, 0],
+        ] {
+            let mut b = vec![0u8; 512];
+            match send(d, &cdb, Some(&mut b)) {
+                Ok((0, _)) if b.iter().any(|x| *x != 0) => return Ok(b),
+                Ok(_) => {}
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// SMART READ DATA (feature 0xD0) or READ THRESHOLDS (0xD1).
+    pub fn smart_read(d: &Dev, feature: u8) -> Result<Vec<u8>, Err> {
+        let b = pio_in(d, 0xB0, feature, 0x4F, 0xC2)?;
+        if super::checksum_ok(&b) {
+            Ok(b)
+        } else {
+            Err(Err::Other)
+        }
+    }
+
+    /// IDENTIFY DEVICE: the model and serial number of the drive itself
+    /// (behind a USB enclosure, the system sees only the enclosure's).
+    pub fn identify(d: &Dev) -> Option<(String, String)> {
+        let b = pio_in(d, 0xEC, 0, 0, 0).ok()?;
+        // ATA strings: words with their two bytes swapped.
+        let text = |from: usize, to: usize| {
+            let s: Vec<u8> = b[from * 2..to * 2].chunks(2).flat_map(|w| [w[1], w[0]]).collect();
+            String::from_utf8_lossy(&s).trim().to_string()
+        };
+        let (serial, model) = (text(10, 20), text(27, 47));
+        (!model.is_empty() && model.chars().all(|c| c.is_ascii_graphic() || c == ' ')).then_some((model, serial))
+    }
+
+    /// SMART RETURN STATUS: Some(true) when the drive says it is fine. The
+    /// answer is in the registers, which come back in the sense data.
+    pub fn smart_status(d: &Dev) -> Option<bool> {
+        // protocol 3 (non-data), CK_COND: return the registers.
+        let cdb = [0x85, 0x06, 0x20, 0, 0xDA, 0, 0, 0, 0, 0, 0x4F, 0, 0xC2, 0, 0xB0, 0];
+        let (_, s) = send(d, &cdb, None).ok()?;
+        let (mid, high) = match s[0] & 0x7F {
+            // Descriptor format: the ATA Status Return descriptor (code 9).
+            0x72 => {
+                let mut at = 8;
+                let end = (8 + s[7] as usize).min(SENSE_LEN);
+                loop {
+                    if at + 12 > end {
+                        return None;
+                    }
+                    if s[at] == 0x09 {
+                        break (s[at + 9], s[at + 11]);
+                    }
+                    at += 2 + s[at + 1] as usize;
+                }
+            }
+            // Fixed format: LBA (15:8) and (23:16) in the command-specific bytes.
+            0x70 if s[12] == 0x00 && s[13] == 0x1D => (s[10], s[11]),
+            _ => return None,
+        };
+        match (mid, high) {
+            (0x4F, 0xC2) => Some(true),
+            (0xF4, 0x2C) => Some(false),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -781,43 +971,139 @@ mod imp {
             }
             return Ok(Some(r));
         }
-        Ok(None)
+        // Known drive, but no SMART values from UDisks (USB drives): keep its
+        // name and size for the report.
+        Ok(Some(r))
+    }
+
+    /// Read the drive's own SMART data into `r` (ATA pass-through). True if
+    /// anything was read; sets `r.elevate` when root would be allowed to.
+    #[cfg(target_os = "linux")]
+    fn native(r: &mut SmartReport, disk: &str) -> bool {
+        // SAFETY: plain libc call.
+        let root = unsafe { libc::geteuid() } == 0;
+        if disk.starts_with("/dev/nvme") {
+            return false;
+        }
+        let d = match sg::open(disk) {
+            Ok(d) => d,
+            Err(sg::Err::Denied) => {
+                r.elevate = !root;
+                return false;
+            }
+            Err(sg::Err::Other) => return false,
+        };
+        let data = match sg::smart_read(&d, 0xD0) {
+            Ok(b) => b,
+            Err(sg::Err::Denied) => {
+                r.elevate = !root;
+                return false;
+            }
+            Err(sg::Err::Other) => return false,
+        };
+        let thresh = sg::smart_read(&d, 0xD1).ok();
+        if let Some((model, serial)) = sg::identify(&d) {
+            if !r.model.is_empty() && r.model != model {
+                let enclosure = std::mem::take(&mut r.model);
+                r.fact("Enclosure", enclosure);
+            }
+            r.model = model;
+            if !serial.is_empty() {
+                r.serial = serial;
+            }
+        }
+        ata_values(r, parse_ata(&data, thresh.as_deref()));
+        if sg::smart_status(&d) == Some(false) {
+            r.warn(Health::Failing, "The drive's own health check says it is failing".into());
+        }
+        r.elevate = false;
+        true
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn native(_: &mut SmartReport, _: &str) -> bool {
+        false
     }
 
     pub(super) fn check(path: &Path) -> Result<SmartReport> {
         let disk = disk_of(path)?;
-        if let Ok(Some(r)) = udisks(&disk) {
-            if r.health != Health::Unknown {
-                return Ok(r);
-            }
-            // UDisks knows the drive but has no SMART values (USB drives): smartctl may.
-            if let Ok(Some(s)) = smartctl(&disk, false) {
-                if s.health != Health::Unknown {
-                    return Ok(s);
-                }
-                return Ok(SmartReport { hint: s.hint.or(r.hint), elevate: s.elevate, ..r });
-            }
-            let mut r = r;
-            r.hint = r.hint.or_else(|| Some(format!("Install smartmontools to read this drive's SMART data (for USB drives too), then click “Check again”. In a terminal: sudo smartctl -a {disk}")));
+        let ud = udisks(&disk).ok().flatten();
+        if let Some(r) = ud.as_ref().filter(|r| r.health != Health::Unknown) {
+            return Ok(r.clone());
+        }
+        // UDisks has no SMART values for this drive (USB drives), or is not
+        // there: read the drive itself.
+        let had_udisks = ud.is_some();
+        let mut r = ud.unwrap_or_else(|| SmartReport::new(&disk, "none"));
+        if native(&mut r, &disk) {
+            r.verdict.clear();
+            r.hint = None;
+            r.source = if had_udisks { "UDisks and the drive's own SMART data" } else { "the drive's own SMART data" }.into();
             return Ok(r);
         }
-        match smartctl(&disk, false)? {
-            Some(r) => Ok(r),
-            None => {
-                let mut r = SmartReport::new(&disk, "none");
-                r.verdict = "The system's disk service gives no SMART data for this drive, and smartctl is not installed.".into();
-                r.hint = Some(format!("Install smartmontools, then run: sudo smartctl -a {disk}"));
-                Ok(r)
+        // smartctl, if installed, knows more USB bridges.
+        let s = smartctl(&disk, false).ok().flatten();
+        let have_smartctl = s.is_some();
+        if let Some(s) = s {
+            if s.health != Health::Unknown {
+                return Ok(s);
             }
+            if !had_udisks {
+                r.source = s.source.clone();
+            }
+            if r.verdict.is_empty() && !s.elevate {
+                r.verdict = s.verdict;
+            }
+            r.warnings.extend(s.warnings);
+            r.elevate |= s.elevate;
         }
+        if r.elevate {
+            if r.verdict.is_empty() {
+                r.verdict = "Reading this drive's SMART data needs administrator rights.".into();
+            }
+            r.hint = Some(format!(
+                "Linux lets programs read the drive's counters (running hours, unsafe shutdowns, errors) only with administrator rights: click “Read all values” to allow it once. In a terminal: bsr smart --admin {}",
+                path.display()
+            ));
+        } else if r.hint.is_none() {
+            r.hint = Some(if have_smartctl {
+                "The drive (or its USB enclosure) gives no SMART values.".into()
+            } else {
+                format!("The drive (or its USB enclosure) gave no SMART values. smartctl (package smartmontools) knows more USB enclosures: install it, then click “Check again”. In a terminal: sudo smartctl -a {disk}")
+            });
+        }
+        if !had_udisks && r.verdict.is_empty() && !have_smartctl && !r.elevate {
+            r.verdict = "The system's disk service gives no SMART data for this drive, and the drive gave none either.".into();
+        }
+        Ok(r)
     }
 
-    pub(super) fn check_elevated(path: &Path) -> Result<SmartReport> {
-        let disk = disk_of(path)?;
-        match smartctl(&disk, true)? {
-            Some(r) => Ok(r),
-            None => bail!("smartctl is not installed: install the smartmontools package first"),
+    /// The program file to start again as root. In an AppImage the running
+    /// file is inside a mount that root cannot open: use the AppImage itself.
+    fn own_exe() -> Result<std::path::PathBuf> {
+        if let Some(a) = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from).filter(|p| p.is_file()) {
+            return Ok(a);
         }
+        std::env::current_exe().context("cannot find this program")
+    }
+
+    /// Run this program again as root through pkexec (the user is asked for
+    /// a password); it reads the drive and writes the result as JSON.
+    pub(super) fn check_elevated(path: &Path) -> Result<SmartReport> {
+        let exe = own_exe()?;
+        let out = run(Command::new("pkexec").arg(&exe).arg(HELPER_ARG).arg(path).arg("-"))?;
+        if matches!(out.status.code(), Some(126) | Some(127)) && out.stdout.is_empty() {
+            bail!("Administrator rights were not given");
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some(line) = text.lines().rev().find(|l| l.starts_with('{')) else {
+            bail!("the administrator check gave no result ({})", String::from_utf8_lossy(&out.stderr).trim());
+        };
+        let res: std::result::Result<SmartReport, String> = serde_json::from_str(line).context("the administrator check gave an unreadable result")?;
+        let mut r = res.map_err(|e| anyhow::anyhow!(e))?;
+        r.source = format!("{} (administrator)", r.source);
+        r.elevate = false;
+        Ok(r)
     }
 }
 

@@ -13,6 +13,7 @@ use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use uuid::Uuid;
 
+use super::fonts;
 use super::settings::{CloseAction, Settings};
 use super::tray::Shared;
 use super::worker::{BinEntry, BinInfo, Cmd, EntrySnap, Ev, Handle, JobSnap, MemberSnap, PoolSnap};
@@ -23,6 +24,9 @@ use std::sync::atomic::Ordering;
 const GREEN: Color32 = Color32::from_rgb(46, 160, 67);
 const AMBER: Color32 = Color32::from_rgb(210, 150, 20);
 const RED: Color32 = Color32::from_rgb(215, 58, 73);
+/// Up to this many connected drives, the explorer has one "Bit age" column
+/// per drive; with more, one column that opens into them on a click.
+const AGE_COLS_MAX: usize = 3;
 
 enum Dialog {
     None,
@@ -266,6 +270,11 @@ impl App {
             s.interaction.selectable_labels = false;
             s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         });
+        fonts::install(&cc.egui_ctx);
+        fonts::apply_text_scale(&cc.egui_ctx, self.settings.text_scale);
+        // Ctrl +/- are handled in `sizes_keys`, so the size is kept in the settings.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        cc.egui_ctx.set_zoom_factor(self.settings.ui_scale);
         self.h.set_ctx(Some(cc.egui_ctx.clone()));
         *self.shared.ctx.lock().unwrap() = Some(cc.egui_ctx.clone());
         self.outcome = Outcome::Open;
@@ -391,12 +400,16 @@ impl App {
             ui.add_space(4.0);
             self.settings_panel(ui);
         });
-        ui.add_space(4.0);
-        if self.pool().is_some() {
-            self.pool_actions(ui);
-            ui.separator();
-        }
-        self.pool_list(ui);
+        // One scroll area for the actions and the pools: with large sizes or a
+        // small window they do not fit, and must not run under the settings.
+        egui::ScrollArea::vertical().id_salt("pools-side").auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(4.0);
+            if self.pool().is_some() {
+                self.pool_actions(ui);
+                ui.separator();
+            }
+            self.pool_list(ui);
+        });
     }
 
     fn pool_list(&mut self, ui: &mut egui::Ui) {
@@ -424,7 +437,8 @@ impl App {
         let mut smart: Option<(String, PathBuf)> = None;
         let mut rename_drive: Option<(Uuid, String)> = None;
         let mut refresh: Option<(Uuid, Option<PathBuf>)> = None;
-        egui::ScrollArea::vertical().id_salt("pool-tree").auto_shrink([false, true]).show(ui, |ui| {
+        // Scrolls with the pool actions above it (see `pools_panel`).
+        ui.scope(|ui| {
             for p in &self.pools {
                 let total = p.members.len();
                 let conn = p.connected();
@@ -699,6 +713,7 @@ impl App {
                 self.h.send(Cmd::SetLanes(self.settings.read_threads));
             }
         });
+        self.sizes_settings(ui);
         if !self.tray_ok {
             return;
         }
@@ -718,6 +733,59 @@ impl App {
             });
         if self.settings.close_action != before {
             self.settings.save();
+        }
+    }
+
+    /// Interface and text size, kept in the settings.
+    fn sizes_settings(&mut self, ui: &mut egui::Ui) {
+        let pct = |v: f64| format!("{:.0} %", v * 100.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("UI size").small().weak());
+            let r = ui
+                .add(egui::DragValue::new(&mut self.settings.ui_scale).range(fonts::UI_SCALE).speed(0.01).custom_formatter(|v, _| pct(v)).custom_parser(|t| t.trim_end_matches([' ', '%']).parse::<f64>().ok().map(|v| v / 100.0)))
+                .on_hover_text("Size of the whole window: text, buttons and spacing.\nCtrl + / Ctrl − / Ctrl 0 work too.");
+            // Applied when the drag ends, so the value does not jump under the mouse.
+            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                self.set_ui_scale(ui.ctx(), self.settings.ui_scale);
+            }
+            ui.label(RichText::new("Text").small().weak());
+            let r = ui
+                .add(egui::DragValue::new(&mut self.settings.text_scale).range(fonts::TEXT_SCALE).speed(0.01).custom_formatter(|v, _| pct(v)).custom_parser(|t| t.trim_end_matches([' ', '%']).parse::<f64>().ok().map(|v| v / 100.0)))
+                .on_hover_text("Size of the text only.");
+            if r.changed() {
+                fonts::apply_text_scale(ui.ctx(), self.settings.text_scale);
+            }
+            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                self.settings.save();
+            }
+            let normal = self.settings.ui_scale == 1.0 && self.settings.text_scale == 1.0;
+            if ui.add_enabled(!normal, egui::Button::new("↺").small()).on_hover_text("Normal sizes").clicked() {
+                self.settings.text_scale = 1.0;
+                fonts::apply_text_scale(ui.ctx(), 1.0);
+                self.set_ui_scale(ui.ctx(), 1.0);
+            }
+        });
+    }
+
+    fn set_ui_scale(&mut self, ctx: &egui::Context, v: f32) {
+        let v = (v * 20.0).round() / 20.0;
+        self.settings.ui_scale = v.clamp(*fonts::UI_SCALE.start(), *fonts::UI_SCALE.end());
+        ctx.set_zoom_factor(self.settings.ui_scale);
+        self.settings.save();
+    }
+
+    /// Ctrl + / Ctrl − / Ctrl 0: the interface size.
+    fn sizes_keys(&mut self, ctx: &egui::Context) {
+        use egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT, ZOOM_RESET};
+        let (reset, up, down) = ctx.input_mut(|i| {
+            (i.consume_shortcut(&ZOOM_RESET), i.consume_shortcut(&ZOOM_IN) || i.consume_shortcut(&ZOOM_IN_SECONDARY), i.consume_shortcut(&ZOOM_OUT))
+        });
+        if reset {
+            self.set_ui_scale(ctx, 1.0);
+        } else if up {
+            self.set_ui_scale(ctx, self.settings.ui_scale + 0.1);
+        } else if down {
+            self.set_ui_scale(ctx, self.settings.ui_scale - 0.1);
         }
     }
 
@@ -801,6 +869,7 @@ impl App {
                 ui.label(RichText::new("No earlier versions found.").weak());
                 return;
             }
+            let (hh, rh) = (fonts::row_height(ui, 20.0), fonts::row_height(ui, 22.0));
             TableBuilder::new(ui)
                 .striped(true)
                 .column(Column::remainder().at_least(240.0).clip(true))
@@ -808,7 +877,7 @@ impl App {
                 .column(Column::auto().at_least(70.0))
                 .column(Column::auto().at_least(90.0))
                 .column(Column::auto())
-                .header(20.0, |mut r| {
+                .header(hh, |mut r| {
                     r.col(|ui| { ui.strong("File"); });
                     r.col(|ui| { ui.strong("Replaced / deleted"); });
                     r.col(|ui| { ui.strong("Size"); });
@@ -816,7 +885,7 @@ impl App {
                     r.col(|_| {});
                 })
                 .body(|body| {
-                    body.rows(22.0, items.len(), |mut row| {
+                    body.rows(rh, items.len(), |mut row| {
                         let v = items[row.index()];
                         row.col(|ui| {
                             ui.label(&v.rel).on_hover_text(&v.rel);
@@ -1241,7 +1310,7 @@ impl App {
                                     .on_hover_text(if cfg!(windows) {
                                         "Windows asks for administrator rights once, then the drive's own SMART data is read\n(running hours, unsafe shutdowns, errors). Nothing is written to the drive."
                                     } else {
-                                        "Asks for your password (pkexec), then reads the drive with smartctl. Nothing is written to the drive."
+                                        "Asks for your password once (pkexec), then the drive's own SMART data is read\n(running hours, unsafe shutdowns, errors). Nothing is written to the drive."
                                     })
                                     .clicked()
                             {
@@ -1406,6 +1475,7 @@ impl App {
                 return;
             }
             let mut reveal: Option<PathBuf> = None;
+            let (hh, rh) = (fonts::row_height(ui, 20.0), fonts::row_height(ui, 22.0));
             TableBuilder::new(ui)
                 .id_salt("binfiles")
                 .striped(true)
@@ -1417,7 +1487,7 @@ impl App {
                 .column(Column::exact(80.0))
                 .column(Column::exact(40.0))
                 .max_scroll_height(320.0)
-                .header(20.0, |mut h| {
+                .header(hh, |mut h| {
                     for t in ["Put there", "Drive", "Folder", "Was at", "Size", ""] {
                         h.col(|ui| {
                             ui.strong(t);
@@ -1425,7 +1495,7 @@ impl App {
                     }
                 })
                 .body(|body| {
-                    body.rows(22.0, rows.len(), |mut row| {
+                    body.rows(rh, rows.len(), |mut row| {
                         let e = rows[row.index()];
                         row.col(|ui| {
                             ui.label(if e.file.at > 0 { fmt_time(e.file.at * 1_000_000_000) } else { "?".into() });
@@ -1620,8 +1690,9 @@ impl App {
                 }
             }
         });
-        ui.horizontal(|ui| {
-            ui.horizontal(|ui| {
+        // Wraps onto a second line when the window is narrow or the UI large.
+        ui.horizontal_wrapped(|ui| {
+            {
                 if ui.button("📁 New folder").clicked() {
                     self.dialog = Dialog::NewFolder { name: "New folder".into() };
                 }
@@ -1646,10 +1717,9 @@ impl App {
                 if ui.button("♻ Trash & quarantine").on_hover_text("See deleted, replaced and damaged files kept on each drive").clicked() {
                     open_bins = true;
                 }
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new("Drop files here to add them").small().weak());
-            });
+            }
+            ui.separator();
+            ui.label(RichText::new("Drop files here to add them").small().weak());
         });
         self.selection_bar(ui, &p);
         ui.separator();
@@ -1675,223 +1745,279 @@ impl App {
             ui.add_space(30.0);
             ui.vertical_centered(|ui| ui.label(RichText::new("This folder is empty. Drop files here or use “Add files…”.").weak()));
         }
+        // Many drives: one "Bit age" column (the oldest age), opened into one per drive on a click.
+        let many_drives = age_cols.len() > AGE_COLS_MAX;
+        let ages_open = !many_drives || self.settings.ages_open;
+        let n_age = if ages_open { age_cols.len() } else { 1 };
+        let mut toggle_ages = false;
+        let (hh, rh) = (fonts::row_height(ui, 22.0), fonts::row_height(ui, 24.0));
         let avail = ui.available_height();
-        TableBuilder::new(ui)
-            .striped(true)
-            .sense(egui::Sense::click())
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::remainder().at_least(220.0).clip(true))
-            .column(Column::exact(90.0))
-            .column(Column::exact(130.0))
-            .columns(Column::exact(105.0), age_cols.len())
-            .column(Column::exact(150.0))
-            .min_scrolled_height(0.0)
-            .max_scroll_height(avail)
-            .header(22.0, |mut h| {
-                h.col(|ui| {
-                    ui.strong("Name");
-                });
-                h.col(|ui| {
-                    ui.strong("Size");
-                });
-                h.col(|ui| {
-                    ui.strong("Modified");
-                });
-                for (_, label) in &age_cols {
+        // Start from the widths kept in the settings (dragged in an earlier session).
+        let age_w = if ages_open { 105.0 } else { 150.0 };
+        let defaults: Vec<f32> = [340.0, 90.0, 130.0].into_iter().chain(std::iter::repeat(age_w).take(n_age)).collect();
+        let init = self.settings.explorer_cols.get(&n_age).filter(|w| w.len() == defaults.len()).cloned().unwrap_or_else(|| defaults.clone());
+        let mins: Vec<f32> = [120.0, 50.0, 60.0].into_iter().chain(std::iter::repeat(50.0).take(n_age)).collect();
+        // The widths drawn this frame, read from the header cells.
+        let mut widths: Vec<f32> = Vec::new();
+        let mut sizing = false;
+        // Wider than the window (wide columns, many drives): scroll sideways.
+        egui::ScrollArea::horizontal().id_salt("explorer-h").auto_shrink([false, false]).show(ui, |ui| {
+            let mut note = |ui: &egui::Ui| {
+                widths.push(ui.max_rect().width());
+                sizing |= ui.is_sizing_pass();
+            };
+            let mut table = TableBuilder::new(ui)
+                // Column widths are kept per number of columns (drives come and go).
+                .id_salt(("explorer", n_age))
+                .striped(true)
+                .resizable(true)
+                .sense(egui::Sense::click())
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+            for (w, min) in init.iter().zip(&mins) {
+                table = table.column(Column::initial(w.max(*min)).at_least(*min).clip(true));
+            }
+            table
+                .column(Column::remainder().at_least(150.0).clip(true))
+                .min_scrolled_height(0.0)
+                .max_scroll_height(avail)
+                .header(hh, |mut h| {
                     h.col(|ui| {
-                        ui.add(egui::Label::new(RichText::new(format!("Age · {label}")).strong()).truncate()).on_hover_text(format!(
-                            "Bit age on drive “{label}”: how long ago each file was last written\nor bit refreshed there. For a folder: its oldest file there.\nHard disks: refresh every 1–3 years (♻ Refresh… next to the drive)."
-                        ));
+                        note(ui);
+                        ui.strong("Name");
                     });
-                }
-                h.col(|ui| {
-                    ui.strong("Protection");
-                });
-            })
-            .body(|body| {
-                body.rows(24.0, rows.len(), |mut row| {
-                    let ri = row.index();
-                    let e: &EntrySnap = &entries[rows[ri]];
-                    row.set_selected(self.selected.contains(&e.path));
-                    let sub = layout.subpools.get(&e.path);
-                    row.col(|ui| {
-                        let icon = if !e.is_dir { "📄" } else if sub.is_some() { "📂" } else { "📁" };
-                        let text = match sub {
-                            Some(n) if n != &e.name => format!("{icon} {}   (sub-pool “{n}”)", e.name),
-                            Some(_) => format!("{icon} {}   (sub-pool)", e.name),
-                            None => format!("{icon} {}", e.name),
-                        };
-                        let t = if e.protected { RichText::new(text) } else { RichText::new(text).weak() };
-                        ui.add(egui::Label::new(t).truncate().selectable(false));
+                    h.col(|ui| {
+                        note(ui);
+                        ui.strong("Size");
                     });
-                    row.col(|ui| {
-                        if !e.is_dir {
-                            ui.label(fmt_size(e.size));
-                        } else if e.files > 0 {
-                            let n = if e.files == 1 { "1 file".to_string() } else { format!("{} files", e.files) };
-                            if e.protected {
-                                ui.label(fmt_size(e.size)).on_hover_text(format!("{n} in this folder and its subfolders"));
-                            } else {
-                                ui.label(RichText::new(fmt_size(e.size)).weak()).on_hover_text(format!("Only the protected files inside: {n}"));
+                    h.col(|ui| {
+                        note(ui);
+                        ui.strong("Modified");
+                    });
+                    if !ages_open {
+                        h.col(|ui| {
+                            note(ui);
+                            let r = ui.add(egui::Button::new(RichText::new(format!("▶ Bit age · {} drives", age_cols.len())).strong()).frame(false).truncate());
+                            if r.on_hover_text("The oldest bit age of each item over all its drives.\nClick to show one column per drive.").clicked() {
+                                toggle_ages = true;
                             }
-                        } else if e.protected {
-                            ui.label(RichText::new("empty").weak()).on_hover_text("No files in this folder");
-                        }
-                    });
-                    row.col(|ui| {
-                        ui.label(fmt_time(e.mtime));
-                    });
-                    for (i, label) in &age_cols {
-                        row.col(|ui| {
-                            bit_age_cell(ui, e, now, *i, label);
                         });
                     }
-                    row.col(|ui| {
-                        if !e.protected {
-                            if nested.iter().any(|n| n == &e.path) {
-                                ui.label(RichText::new("🔒 Other pool").color(AMBER)).on_hover_text("The folder of another pool: join it or leave it out (see above)");
-                            } else if layout.excluded.contains(&e.path) {
-                                ui.label(RichText::new("🚫 Left out").weak()).on_hover_text("Left out of the pool: right-click to include it again");
-                            } else if layout.added.keys().chain(layout.subpools.keys()).any(|a| bsr::fsutil::is_under(a, &e.path)) {
-                                ui.label(RichText::new("◔ Partly protected").weak()).on_hover_text("Not protected itself, but folders inside it are");
-                            } else {
-                                ui.label(RichText::new("Not protected").weak()).on_hover_text("Select it and click 🛡 Protect, or right-click › Protect this folder");
-                            }
-                        } else if let Some(pr) = &e.problem {
-                            ui.label(RichText::new("⚠ Damaged").color(RED)).on_hover_text(pr);
-                        } else if e.copies >= total && total >= 2 {
-                            ui.label(RichText::new(format!("✔ Secured ×{}", e.copies)).color(GREEN)).on_hover_text("Identical, hash-verified copies on every drive");
-                        } else if e.copies >= 1 {
-                            ui.label(RichText::new(format!("◑ {} of {total} copies", e.copies)).color(AMBER))
-                                .on_hover_text("Not on every drive yet (a drive is not connected, or there is only one drive)");
-                        } else {
-                            ui.label(RichText::new("⏳ Pending").color(AMBER));
+                    for (k, (_, label)) in age_cols.iter().enumerate() {
+                        if !ages_open {
+                            break;
                         }
-                    });
-                    let resp = row.response();
-                    if resp.clicked() {
-                        if mods.command {
-                            if !self.selected.remove(&e.path) {
-                                self.selected.insert(e.path.clone());
-                            }
-                            self.anchor = Some(ri);
-                        } else if mods.shift && self.anchor.is_some() {
-                            let a = self.anchor.unwrap();
-                            let (lo, hi) = if a < ri { (a, ri) } else { (ri, a) };
-                            self.selected = (lo..=hi).map(|k| entries[rows[k]].path.clone()).collect();
-                        } else {
-                            self.selected = [e.path.clone()].into();
-                            self.anchor = Some(ri);
-                        }
-                    }
-                    if resp.double_clicked() {
-                        if e.is_dir {
-                            open_dir = Some(e.path.clone());
-                        } else {
-                            action = Some(("open", e.path.clone()));
-                        }
-                    }
-                    resp.context_menu(|ui| {
-                        if !self.selected.contains(&e.path) {
-                            self.selected = [e.path.clone()].into();
-                        }
-                        if ui.button("Open").clicked() {
-                            action = Some(if e.is_dir { ("enter", e.path.clone()) } else { ("open", e.path.clone()) });
-                            ui.close_menu();
-                        }
-                        if ui.button("Show in file manager").clicked() {
-                            action = Some(("reveal", e.path.clone()));
-                            ui.close_menu();
-                        }
-                        if e.is_dir {
-                            ui.separator();
-                            // With several folders selected, the action is for all that fit.
-                            let many = self.selected.len() > 1 && self.selected.contains(&e.path);
-                            let n = |what: &str| if many { self.also_selected(&p, &e.path, what).len() } else { 1 };
-                            let label = |what: &str, one: &str, several: &str| {
-                                let k = n(what);
-                                if k > 1 { several.replace("{n}", &k.to_string()) } else { one.to_string() }
-                            };
-                            let is_nested = nested.iter().any(|n| n == &e.path);
-                            let is_top = layout.added.contains_key(&e.path) && layout.tops().contains(&e.path);
-                            if is_nested {
-                                if ui.button("Join this pool into this one…").clicked() {
-                                    action = Some(("join", e.path.clone()));
-                                    ui.close_menu();
+                        h.col(|ui| {
+                            note(ui);
+                            if many_drives && k == 0 {
+                                if ui.add(egui::Button::new(RichText::new("◀").strong()).frame(false)).on_hover_text("Show one “Bit age” column for all drives").clicked() {
+                                    toggle_ages = true;
                                 }
-                                if ui.button(label("leaveout", "Leave it out…", "Leave {n} folders out…")).clicked() {
+                            }
+                            ui.add(egui::Label::new(RichText::new(format!("Age · {label}")).strong()).truncate()).on_hover_text(format!(
+                                "Bit age on drive “{label}”: how long ago each file was last written\nor bit refreshed there. For a folder: its oldest file there.\nHard disks: refresh every 1–3 years (♻ Refresh… next to the drive)."
+                            ));
+                        });
+                    }
+                    h.col(|ui| {
+                        ui.strong("Protection");
+                    });
+                })
+                .body(|body| {
+                    body.rows(rh, rows.len(), |mut row| {
+                        let ri = row.index();
+                        let e: &EntrySnap = &entries[rows[ri]];
+                        row.set_selected(self.selected.contains(&e.path));
+                        let sub = layout.subpools.get(&e.path);
+                        row.col(|ui| {
+                            let icon = if !e.is_dir { "📄" } else if sub.is_some() { "📂" } else { "📁" };
+                            let text = match sub {
+                                Some(n) if n != &e.name => format!("{icon} {}   (sub-pool “{n}”)", e.name),
+                                Some(_) => format!("{icon} {}   (sub-pool)", e.name),
+                                None => format!("{icon} {}", e.name),
+                            };
+                            let t = if e.protected { RichText::new(text) } else { RichText::new(text).weak() };
+                            ui.add(egui::Label::new(t).truncate().selectable(false));
+                        });
+                        row.col(|ui| {
+                            if !e.is_dir {
+                                ui.label(fmt_size(e.size));
+                            } else if e.files > 0 {
+                                let n = if e.files == 1 { "1 file".to_string() } else { format!("{} files", e.files) };
+                                if e.protected {
+                                    ui.label(fmt_size(e.size)).on_hover_text(format!("{n} in this folder and its subfolders"));
+                                } else {
+                                    ui.label(RichText::new(fmt_size(e.size)).weak()).on_hover_text(format!("Only the protected files inside: {n}"));
+                                }
+                            } else if e.protected {
+                                ui.label(RichText::new("empty").weak()).on_hover_text("No files in this folder");
+                            }
+                        });
+                        row.col(|ui| {
+                            ui.label(fmt_time(e.mtime));
+                        });
+                        if ages_open {
+                            for (i, label) in &age_cols {
+                                row.col(|ui| {
+                                    bit_age_cell(ui, e, now, *i, label);
+                                });
+                            }
+                        } else {
+                            row.col(|ui| {
+                                bit_age_oldest_cell(ui, e, now, &age_cols);
+                            });
+                        }
+                        row.col(|ui| {
+                            if !e.protected {
+                                if nested.iter().any(|n| n == &e.path) {
+                                    ui.label(RichText::new("🔒 Other pool").color(AMBER)).on_hover_text("The folder of another pool: join it or leave it out (see above)");
+                                } else if layout.excluded.contains(&e.path) {
+                                    ui.label(RichText::new("🚫 Left out").weak()).on_hover_text("Left out of the pool: right-click to include it again");
+                                } else if layout.added.keys().chain(layout.subpools.keys()).any(|a| bsr::fsutil::is_under(a, &e.path)) {
+                                    ui.label(RichText::new("◔ Partly protected").weak()).on_hover_text("Not protected itself, but folders inside it are");
+                                } else {
+                                    ui.label(RichText::new("Not protected").weak()).on_hover_text("Select it and click 🛡 Protect, or right-click › Protect this folder");
+                                }
+                            } else if let Some(pr) = &e.problem {
+                                ui.label(RichText::new("⚠ Damaged").color(RED)).on_hover_text(pr);
+                            } else if e.copies >= total && total >= 2 {
+                                ui.label(RichText::new(format!("✔ Secured ×{}", e.copies)).color(GREEN)).on_hover_text("Identical, hash-verified copies on every drive");
+                            } else if e.copies >= 1 {
+                                ui.label(RichText::new(format!("◑ {} of {total} copies", e.copies)).color(AMBER))
+                                    .on_hover_text("Not on every drive yet (a drive is not connected, or there is only one drive)");
+                            } else {
+                                ui.label(RichText::new("⏳ Pending").color(AMBER));
+                            }
+                        });
+                        let resp = row.response();
+                        if resp.clicked() {
+                            if mods.command {
+                                if !self.selected.remove(&e.path) {
+                                    self.selected.insert(e.path.clone());
+                                }
+                                self.anchor = Some(ri);
+                            } else if mods.shift && self.anchor.is_some() {
+                                let a = self.anchor.unwrap();
+                                let (lo, hi) = if a < ri { (a, ri) } else { (ri, a) };
+                                self.selected = (lo..=hi).map(|k| entries[rows[k]].path.clone()).collect();
+                            } else {
+                                self.selected = [e.path.clone()].into();
+                                self.anchor = Some(ri);
+                            }
+                        }
+                        if resp.double_clicked() {
+                            if e.is_dir {
+                                open_dir = Some(e.path.clone());
+                            } else {
+                                action = Some(("open", e.path.clone()));
+                            }
+                        }
+                        resp.context_menu(|ui| {
+                            if !self.selected.contains(&e.path) {
+                                self.selected = [e.path.clone()].into();
+                            }
+                            if ui.button("Open").clicked() {
+                                action = Some(if e.is_dir { ("enter", e.path.clone()) } else { ("open", e.path.clone()) });
+                                ui.close_menu();
+                            }
+                            if ui.button("Show in file manager").clicked() {
+                                action = Some(("reveal", e.path.clone()));
+                                ui.close_menu();
+                            }
+                            if e.is_dir {
+                                ui.separator();
+                                // With several folders selected, the action is for all that fit.
+                                let many = self.selected.len() > 1 && self.selected.contains(&e.path);
+                                let n = |what: &str| if many { self.also_selected(&p, &e.path, what).len() } else { 1 };
+                                let label = |what: &str, one: &str, several: &str| {
+                                    let k = n(what);
+                                    if k > 1 { several.replace("{n}", &k.to_string()) } else { one.to_string() }
+                                };
+                                let is_nested = nested.iter().any(|n| n == &e.path);
+                                let is_top = layout.added.contains_key(&e.path) && layout.tops().contains(&e.path);
+                                if is_nested {
+                                    if ui.button("Join this pool into this one…").clicked() {
+                                        action = Some(("join", e.path.clone()));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button(label("leaveout", "Leave it out…", "Leave {n} folders out…")).clicked() {
+                                        action = Some(("leaveout", e.path.clone()));
+                                        ui.close_menu();
+                                    }
+                                } else if layout.excluded.contains(&e.path) {
+                                    if ui.button(label("include", "Include it again", "Include {n} folders again")).clicked() {
+                                        action = Some(("include", e.path.clone()));
+                                        ui.close_menu();
+                                    }
+                                } else if !e.protected {
+                                    if ui.button(label("protect", "🛡 Protect this folder", "🛡 Protect {n} folders")).on_hover_text("Hash it and mirror it to every drive").clicked() {
+                                        action = Some(("protect", e.path.clone()));
+                                        ui.close_menu();
+                                    }
+                                } else if is_top {
+                                    if ui.button(label("unprotect", "Stop protecting…", "Stop protecting {n} folders…")).on_hover_text("Its files stay; they are no longer checked or mirrored").clicked() {
+                                        action = Some(("unprotect", e.path.clone()));
+                                        ui.close_menu();
+                                    }
+                                } else if ui.button(label("leaveout", "Leave out of the pool…", "Leave {n} folders out of the pool…")).on_hover_text("Its files stay; they are no longer checked or mirrored").clicked() {
                                     action = Some(("leaveout", e.path.clone()));
                                     ui.close_menu();
                                 }
-                            } else if layout.excluded.contains(&e.path) {
-                                if ui.button(label("include", "Include it again", "Include {n} folders again")).clicked() {
-                                    action = Some(("include", e.path.clone()));
-                                    ui.close_menu();
-                                }
-                            } else if !e.protected {
-                                if ui.button(label("protect", "🛡 Protect this folder", "🛡 Protect {n} folders")).on_hover_text("Hash it and mirror it to every drive").clicked() {
-                                    action = Some(("protect", e.path.clone()));
-                                    ui.close_menu();
-                                }
-                            } else if is_top {
-                                if ui.button(label("unprotect", "Stop protecting…", "Stop protecting {n} folders…")).on_hover_text("Its files stay; they are no longer checked or mirrored").clicked() {
-                                    action = Some(("unprotect", e.path.clone()));
-                                    ui.close_menu();
-                                }
-                            } else if ui.button(label("leaveout", "Leave out of the pool…", "Leave {n} folders out of the pool…")).on_hover_text("Its files stay; they are no longer checked or mirrored").clicked() {
-                                action = Some(("leaveout", e.path.clone()));
-                                ui.close_menu();
-                            }
-                            if !is_nested && !layout.excluded.contains(&e.path) {
-                                if layout.subpools.contains_key(&e.path) {
-                                    if ui.button("Rename sub-pool…").clicked() {
+                                if !is_nested && !layout.excluded.contains(&e.path) {
+                                    if layout.subpools.contains_key(&e.path) {
+                                        if ui.button("Rename sub-pool…").clicked() {
+                                            action = Some(("subpool", e.path.clone()));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Remove sub-pool…").clicked() {
+                                            action = Some(("nosubpool", e.path.clone()));
+                                            ui.close_menu();
+                                        }
+                                    } else if ui.button("📂 Make sub-pool…").on_hover_text("A named place in the pool that jobs can focus on").clicked() {
                                         action = Some(("subpool", e.path.clone()));
                                         ui.close_menu();
                                     }
-                                    if ui.button("Remove sub-pool…").clicked() {
-                                        action = Some(("nosubpool", e.path.clone()));
-                                        ui.close_menu();
-                                    }
-                                } else if ui.button("📂 Make sub-pool…").on_hover_text("A named place in the pool that jobs can focus on").clicked() {
-                                    action = Some(("subpool", e.path.clone()));
-                                    ui.close_menu();
                                 }
                             }
-                        }
-                        if !e.protected && e.files == 0 {
-                            return;
-                        }
-                        ui.separator();
-                        let k = self.refreshable(&entries).len();
-                        let what = if k > 1 { format!("♻ Bit refresh {k} items…") } else { "♻ Bit refresh…".to_string() };
-                        if ui.button(what).on_hover_text("Rewrite these files on one drive, one file at a time, to renew the stored bits").clicked() {
-                            action = Some(("refresh", e.path.clone()));
-                            ui.close_menu();
-                        }
-                        if !e.protected {
-                            return;
-                        }
-                        ui.separator();
-                        if ui.button("Copy   Ctrl+C").clicked() {
-                            action = Some(("copy", String::new()));
-                            ui.close_menu();
-                        }
-                        if ui.button("Cut    Ctrl+X").clicked() {
-                            action = Some(("cut", String::new()));
-                            ui.close_menu();
-                        }
-                        if ui.button("Rename   F2").clicked() {
-                            action = Some(("rename", e.path.clone()));
-                            ui.close_menu();
-                        }
-                        if ui.button("Delete   Del").clicked() {
-                            action = Some(("delete", String::new()));
-                            ui.close_menu();
-                        }
+                            if !e.protected && e.files == 0 {
+                                return;
+                            }
+                            ui.separator();
+                            let k = self.refreshable(&entries).len();
+                            let what = if k > 1 { format!("♻ Bit refresh {k} items…") } else { "♻ Bit refresh…".to_string() };
+                            if ui.button(what).on_hover_text("Rewrite these files on one drive, one file at a time, to renew the stored bits").clicked() {
+                                action = Some(("refresh", e.path.clone()));
+                                ui.close_menu();
+                            }
+                            if !e.protected {
+                                return;
+                            }
+                            ui.separator();
+                            if ui.button("Copy   Ctrl+C").clicked() {
+                                action = Some(("copy", String::new()));
+                                ui.close_menu();
+                            }
+                            if ui.button("Cut    Ctrl+X").clicked() {
+                                action = Some(("cut", String::new()));
+                                ui.close_menu();
+                            }
+                            if ui.button("Rename   F2").clicked() {
+                                action = Some(("rename", e.path.clone()));
+                                ui.close_menu();
+                            }
+                            if ui.button("Delete   Del").clicked() {
+                                action = Some(("delete", String::new()));
+                                ui.close_menu();
+                            }
+                        });
                     });
                 });
-            });
+        });
 
+        if toggle_ages {
+            self.settings.ages_open = !self.settings.ages_open;
+            self.settings.save();
+        }
+        self.keep_col_widths(ctx, n_age, widths, sizing, &init);
         if let Some(d) = open_dir {
             self.cwd = d;
             self.selected.clear();
@@ -1938,7 +2064,7 @@ impl App {
     /// Toolbar row: protection actions for the selected folders.
     fn selection_bar(&mut self, ui: &mut egui::Ui, p: &PoolSnap) {
         let mut act: Option<(&'static str, String)> = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let n = self.selected.len();
             if n == 0 {
                 ui.label(RichText::new("Select files or folders (Ctrl/Shift for several, Ctrl+A for all) to protect them, bit refresh them, stop protecting them or leave them out.").small().weak());
@@ -2799,8 +2925,24 @@ impl App {
         }
     }
 
+    /// Keep the explorer's column widths once a divider is let go (`init`:
+    /// the widths it started from; `sizing`: egui's first measuring pass).
+    fn keep_col_widths(&mut self, ctx: &egui::Context, n_age: usize, widths: Vec<f32>, sizing: bool, init: &[f32]) {
+        if sizing || widths.len() != init.len() || ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let widths: Vec<f32> = widths.iter().map(|w| w.round()).collect();
+        let saved = self.settings.explorer_cols.get(&n_age).map(Vec::as_slice).unwrap_or(init);
+        if saved.len() == widths.len() && saved.iter().zip(&widths).all(|(a, b)| (a - b).abs() < 1.0) {
+            return;
+        }
+        self.settings.explorer_cols.insert(n_age, widths);
+        self.settings.save();
+    }
+
     fn frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_close(ctx);
+        self.sizes_keys(ctx);
         self.poll();
         // Progress is read straight from the running jobs: redraw 10× a second while any runs.
         let running = self.jobs.iter().any(|j| j.state == JobState::Running);
@@ -2925,12 +3067,7 @@ fn bit_age_cell(ui: &mut egui::Ui, e: &EntrySnap, now: i64, slot: usize, drive: 
         return;
     }
     let secs = (now - age).max(0);
-    let text = match secs {
-        0..=59 => "< 1 min".to_string(),
-        60..=3_599 => format!("{} min", secs / 60),
-        3_600..=86_399 => format!("{} h", secs / 3_600),
-        _ => fmt_age(secs),
-    };
+    let text = short_age(secs);
     // Past the 1–3 years recommended for hard disks.
     let t = if secs > 3 * 31_536_000 { RichText::new(text).color(AMBER) } else { RichText::new(text) };
     let tip = if e.is_dir {
@@ -2939,6 +3076,39 @@ fn bit_age_cell(ui: &mut egui::Ui, e: &EntrySnap, now: i64, slot: usize, drive: 
         format!("Written{on} or bit refreshed {} ago, on {}.", fmt_age(secs), fmt_date(age))
     };
     ui.label(t).on_hover_text(tip);
+}
+
+/// The oldest bit age of `e` over the drives `cols` (slot, name): one column
+/// standing for all of them when there are many.
+fn bit_age_oldest_cell(ui: &mut egui::Ui, e: &EntrySnap, now: i64, cols: &[(usize, String)]) {
+    use bsr::fsutil::fmt_age;
+    let known: Vec<(i64, &str)> = cols.iter().filter_map(|(i, l)| e.ages.get(*i).copied().filter(|a| *a > 0).map(|a| (a, l.as_str()))).collect();
+    let Some(&(oldest, drive)) = known.iter().min_by_key(|(a, _)| *a) else {
+        if (!e.is_dir && e.protected) || e.files > 0 {
+            ui.label(RichText::new("–").weak()).on_hover_text("Not known yet: read at the next scan (or not copied yet)");
+        }
+        return;
+    };
+    let mut tip = String::from("Bit age on each drive:");
+    for (i, l) in cols {
+        let a = e.ages.get(*i).copied().unwrap_or(0);
+        let v = if a > 0 { fmt_age((now - a).max(0)) } else { "not known yet".into() };
+        tip.push_str(&format!("\n  {l}: {v}"));
+    }
+    let secs = (now - oldest).max(0);
+    let text = format!("{} · {drive}", short_age(secs));
+    let t = if secs > 3 * 31_536_000 { RichText::new(text).color(AMBER) } else { RichText::new(text) };
+    ui.add(egui::Label::new(t).truncate()).on_hover_text(tip);
+}
+
+/// An age in a few characters: "< 1 min", "5 min", "3 h", then days or more.
+fn short_age(secs: i64) -> String {
+    match secs {
+        0..=59 => "< 1 min".to_string(),
+        60..=3_599 => format!("{} min", secs / 60),
+        3_600..=86_399 => format!("{} h", secs / 3_600),
+        _ => bsr::fsutil::fmt_age(secs),
+    }
 }
 
 fn refresh_age_line(ui: &mut egui::Ui, a: &bsr::pool::RefreshAge) {

@@ -20,6 +20,8 @@ name = "bsr"
 path = "src/bin/bsr.rs"
 
 [dependencies]
+# Only to check a system CJK font before handing it to egui (already used by egui).
+ab_glyph = "0.2"
 anyhow = "1"
 base64 = { version = "0.22", optional = true }
 blake3 = "1"

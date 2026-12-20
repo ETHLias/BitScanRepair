@@ -51,7 +51,11 @@ fn ask_switch(running: &str) -> Choice {
         run_and_return: true,
         ..Default::default()
     };
+    let mut fonts_set = false;
     let _ = eframe::run_simple_native("BitScanRepair", opts, move |ctx, _| {
+        if !std::mem::replace(&mut fonts_set, true) {
+            gui::fonts::install(ctx);
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(6.0);
             ui.heading("BitScanRepair is already running");
@@ -84,7 +88,11 @@ fn tell(title: &str, msg: &str) {
         run_and_return: true,
         ..Default::default()
     };
+    let mut fonts_set = false;
     let _ = eframe::run_simple_native("BitScanRepair", opts, move |ctx, _| {
+        if !std::mem::replace(&mut fonts_set, true) {
+            gui::fonts::install(ctx);
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(6.0);
             ui.label(&msg);

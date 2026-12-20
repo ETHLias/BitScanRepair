@@ -1,6 +1,7 @@
 //! User preferences, stored as `settings.json` in the app's config folder
 //! (Linux: ~/.config/bitscanrepair, Windows: %APPDATA%\bitscanrepair).
 
+use std::collections::BTreeMap;
 use std::fs;
 
 use bsr::registry::config_dir;
@@ -34,6 +35,10 @@ pub fn default_job_title_width() -> f32 {
     260.0
 }
 
+fn one() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -50,11 +55,25 @@ pub struct Settings {
     /// progress bars is dragged by the user).
     #[serde(default = "default_job_title_width")]
     pub job_title_width: f32,
+    /// Size of the whole interface (1.0 = normal; Ctrl +/- / Ctrl 0 too).
+    #[serde(default = "one")]
+    pub ui_scale: f32,
+    /// Size of the text, on top of `ui_scale` (1.0 = normal).
+    #[serde(default = "one")]
+    pub text_scale: f32,
+    /// With many drives, the explorer shows one "Bit age" column; when open,
+    /// one per drive.
+    #[serde(default)]
+    pub ages_open: bool,
+    /// Widths of the explorer's columns, dragged by the user (all but the
+    /// last, which fills the rest), by the number of "Bit age" columns shown.
+    #[serde(default)]
+    pub explorer_cols: BTreeMap<usize, Vec<f32>>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { close_action: CloseAction::default(), read_threads: default_threads(), jobs_height: default_jobs_height(), log_height: default_log_height(), job_title_width: default_job_title_width() }
+        Settings { close_action: CloseAction::default(), read_threads: default_threads(), jobs_height: default_jobs_height(), log_height: default_log_height(), job_title_width: default_job_title_width(), ui_scale: 1.0, text_scale: 1.0, ages_open: false, explorer_cols: BTreeMap::new() }
     }
 }
 
